@@ -322,6 +322,20 @@ async def delete_material(material_id: str, current_user=Depends(get_current_use
     return {"message": "Deleted successfully"}
 
 
+# ─── ADMIN GUARD ──────────────────────────────────────────────────────────────
+async def require_admin(current_user=Depends(get_current_user)):
+    user_id = current_user["id"]
+    async with httpx.AsyncClient() as client:
+        r = await client.get(
+            f"{SUPABASE_URL}/rest/v1/profiles?id=eq.{user_id}&select=role",
+            headers=anon_headers()
+        )
+    profiles = r.json()
+    if not profiles or profiles[0].get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return current_user
+
+
 # ─── ADMIN ────────────────────────────────────────────────────────────────────
 class CourseBody(BaseModel):
     code: str
@@ -342,8 +356,60 @@ class QuestionBody(BaseModel):
     option_d: str
     correct_option: int
 
+@app.get("/admin/users")
+async def get_all_users(admin=Depends(require_admin)):
+    async with httpx.AsyncClient() as client:
+        r = await client.get(
+            f"{SUPABASE_URL}/rest/v1/profiles?select=id,name,matric_no,role,avatar_color,is_online,created_at&order=created_at.desc",
+            headers=service_headers()
+        )
+    users = r.json()
+    return {"total": len(users), "users": users}
+
+@app.get("/admin/users/{user_id}")
+async def get_user_detail(user_id: str, admin=Depends(require_admin)):
+    async with httpx.AsyncClient() as client:
+        profile_r = await client.get(
+            f"{SUPABASE_URL}/rest/v1/profiles?id=eq.{user_id}&select=*",
+            headers=service_headers()
+        )
+        results_r = await client.get(
+            f"{SUPABASE_URL}/rest/v1/quiz_results?student_id=eq.{user_id}&order=created_at.desc&select=*,courses(code,name)",
+            headers=service_headers()
+        )
+    profile = profile_r.json()
+    results = results_r.json()
+    return {
+        "profile": profile[0] if profile else {},
+        "quiz_history": results,
+        "total_quizzes": len(results),
+    }
+
+@app.patch("/admin/users/{user_id}/role")
+async def update_user_role(user_id: str, role: str, admin=Depends(require_admin)):
+    if role not in ("student", "admin"):
+        raise HTTPException(status_code=400, detail="Role must be 'student' or 'admin'")
+    async with httpx.AsyncClient() as client:
+        r = await client.patch(
+            f"{SUPABASE_URL}/rest/v1/profiles?id=eq.{user_id}",
+            headers={**service_headers(), "Prefer": "return=representation"},
+            json={"role": role}
+        )
+    return r.json()
+
+@app.delete("/admin/users/{user_id}")
+async def delete_user(user_id: str, admin=Depends(require_admin)):
+    async with httpx.AsyncClient() as client:
+        r = await client.delete(
+            f"{SUPABASE_URL}/auth/v1/admin/users/{user_id}",
+            headers=service_headers()
+        )
+    if r.status_code not in (200, 204):
+        raise HTTPException(status_code=400, detail="Could not delete user")
+    return {"message": "User deleted successfully"}
+
 @app.post("/admin/courses")
-async def add_course(body: CourseBody, current_user=Depends(get_current_user)):
+async def add_course(body: CourseBody, admin=Depends(require_admin)):
     async with httpx.AsyncClient() as client:
         r = await client.post(
             f"{SUPABASE_URL}/rest/v1/courses",
@@ -352,8 +418,17 @@ async def add_course(body: CourseBody, current_user=Depends(get_current_user)):
         )
     return r.json()
 
+@app.delete("/admin/courses/{course_id}")
+async def delete_course(course_id: str, admin=Depends(require_admin)):
+    async with httpx.AsyncClient() as client:
+        r = await client.delete(
+            f"{SUPABASE_URL}/rest/v1/courses?id=eq.{course_id}",
+            headers=service_headers()
+        )
+    return {"message": "Course deleted"}
+
 @app.post("/admin/topics")
-async def add_topic(body: TopicBody, current_user=Depends(get_current_user)):
+async def add_topic(body: TopicBody, admin=Depends(require_admin)):
     async with httpx.AsyncClient() as client:
         r = await client.post(
             f"{SUPABASE_URL}/rest/v1/topics",
@@ -362,8 +437,17 @@ async def add_topic(body: TopicBody, current_user=Depends(get_current_user)):
         )
     return r.json()
 
+@app.delete("/admin/topics/{topic_id}")
+async def delete_topic(topic_id: str, admin=Depends(require_admin)):
+    async with httpx.AsyncClient() as client:
+        r = await client.delete(
+            f"{SUPABASE_URL}/rest/v1/topics?id=eq.{topic_id}",
+            headers=service_headers()
+        )
+    return {"message": "Topic deleted"}
+
 @app.post("/admin/questions")
-async def add_question(body: QuestionBody, current_user=Depends(get_current_user)):
+async def add_question(body: QuestionBody, admin=Depends(require_admin)):
     async with httpx.AsyncClient() as client:
         r = await client.post(
             f"{SUPABASE_URL}/rest/v1/questions",
@@ -373,10 +457,34 @@ async def add_question(body: QuestionBody, current_user=Depends(get_current_user
     return r.json()
 
 @app.delete("/admin/questions/{question_id}")
-async def delete_question(question_id: str, current_user=Depends(get_current_user)):
+async def delete_question(question_id: str, admin=Depends(require_admin)):
     async with httpx.AsyncClient() as client:
         r = await client.delete(
             f"{SUPABASE_URL}/rest/v1/questions?id=eq.{question_id}",
             headers=service_headers()
         )
     return {"message": "Deleted"}
+
+@app.get("/admin/stats")
+async def admin_stats(admin=Depends(require_admin)):
+    async with httpx.AsyncClient() as client:
+        users_r    = await client.get(f"{SUPABASE_URL}/rest/v1/profiles?select=id,role", headers=service_headers())
+        courses_r  = await client.get(f"{SUPABASE_URL}/rest/v1/courses?select=id", headers=service_headers())
+        questions_r= await client.get(f"{SUPABASE_URL}/rest/v1/questions?select=id", headers=service_headers())
+        results_r  = await client.get(f"{SUPABASE_URL}/rest/v1/quiz_results?select=id,percentage", headers=service_headers())
+        materials_r= await client.get(f"{SUPABASE_URL}/rest/v1/study_materials?select=id", headers=service_headers())
+
+    users     = users_r.json()
+    results   = results_r.json()
+    students  = [u for u in users if u.get("role") == "student"]
+    scores    = [r["percentage"] for r in results if r.get("percentage")]
+    avg_score = round(sum(float(s) for s in scores) / len(scores), 1) if scores else 0
+
+    return {
+        "total_students": len(students),
+        "total_courses": len(courses_r.json()),
+        "total_questions": len(questions_r.json()),
+        "total_quizzes_taken": len(results),
+        "total_materials": len(materials_r.json()),
+        "average_score": avg_score,
+    }
